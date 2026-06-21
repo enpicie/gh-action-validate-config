@@ -1,0 +1,73 @@
+name: Validate Config
+description: >-
+  Fail-fast before deploy if any required secret declared in
+  config/app-config.yaml is missing from the {app}/{env} AWS Secrets Manager
+  secret. Part of the enpicie env/secrets keystone.
+
+inputs:
+  app_name:
+    description: Application identifier (matches APP_NAME / the manifest `app`).
+    required: true
+  deployment_env:
+    description: Environment (e.g. prod).
+    required: true
+  aws_region:
+    description: AWS region the secret lives in.
+    required: true
+  manifest_path:
+    description: Path to the config manifest.
+    required: false
+    default: config/app-config.yaml
+
+runs:
+  using: composite
+  steps:
+    - name: Validate required secrets exist
+      shell: bash
+      env:
+        APP_NAME: ${{ inputs.app_name }}
+        DEPLOYMENT_ENV: ${{ inputs.deployment_env }}
+        AWS_REGION: ${{ inputs.aws_region }}
+        MANIFEST: ${{ inputs.manifest_path }}
+      run: |
+        set -euo pipefail
+
+        if [ ! -f "$MANIFEST" ]; then
+          echo "::error::Config manifest not found at $MANIFEST"
+          exit 1
+        fi
+
+        python3 -m pip install --quiet pyyaml
+
+        SECRET_ID="${APP_NAME}/${DEPLOYMENT_ENV}"
+        # Secret may not exist yet on a first deploy — treat as empty rather than crash.
+        if SECRET_JSON=$(aws secretsmanager get-secret-value \
+              --secret-id "$SECRET_ID" --region "$AWS_REGION" \
+              --query SecretString --output text 2>/dev/null); then
+          :
+        else
+          SECRET_JSON='{}'
+          echo "::warning::Secret '$SECRET_ID' not found or unreadable; treating as empty."
+        fi
+        export SECRET_JSON
+
+        # Only secret-key NAMES are ever printed — never values.
+        python3 - <<'PY'
+        import os, sys, json, yaml
+
+        manifest = yaml.safe_load(open(os.environ["MANIFEST"])) or {}
+        try:
+            present = set(json.loads(os.environ.get("SECRET_JSON") or "{}").keys())
+        except json.JSONDecodeError:
+            print("::error::Secret string is not valid JSON (expected a {app}/{env} JSON blob).")
+            sys.exit(1)
+
+        missing = [
+            v["name"] for v in (manifest.get("vars") or [])
+            if v.get("secret") and v.get("required") and v["name"] not in present
+        ]
+        if missing:
+            print("::error::Missing required secret keys in Secrets Manager: " + ", ".join(missing))
+            sys.exit(1)
+        print("OK: all required secret keys are present in Secrets Manager.")
+        PY
